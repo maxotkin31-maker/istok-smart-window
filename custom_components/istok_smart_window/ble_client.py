@@ -76,6 +76,11 @@ MOVE_TIMEOUT = 90.0
 POLL_WHILE_MOVING = 3.0
 COALESCE_DELAY = 0.3
 CALIBRATION_LEG_TIMEOUT = 120.0
+# «Стоп» перед каждой командой положения: сколько ждать ответ «остановлено»
+# и пауза на успокоение контроллера после остановки.
+PRESTOP_TIMEOUT = 0.9
+PRESTOP_SETTLE = 0.4
+STALE_STOP_GRACE = 2.5
 
 
 class IstokWindowError(Exception):
@@ -592,6 +597,64 @@ class IstokWindowClient:
             for w in waiters:
                 w.cancel()
 
+    async def _stop_before_position(
+        self, session: _Session
+    ) -> tuple[_Session, WindowStatus | None, str | None]:
+        """Отправить «Стоп» перед командой положения.
+
+        Контроллер «Исток-Смарт» воспринимает новую команду положения,
+        пришедшую во время хода, как «Стоп»: привод останавливается и
+        дальше не едет. Поэтому перед каждой установкой позиции сначала
+        отправляем «Стоп» (даже если привод уже стоит), ждём ответ
+        «остановлено» (не дольше PRESTOP_TIMEOUT) и короткую паузу,
+        чтобы ответ на «Стоп» не был принят за завершение новой команды.
+        Возвращает (сеанс, последнее состояние, "superseded" | "auth_fail" | None).
+        """
+        last: WindowStatus | None = None
+        start = len(session.notifications)
+        await session.write(bytes([0x01, CMD_STOP]) + self._key())
+        deadline = time.monotonic() + PRESTOP_TIMEOUT
+        stopped = False
+        while True:
+            if self._pending is not None:
+                return session, last, "superseded"
+            notes = session.notifications
+            while start < len(notes):
+                d = notes[start]
+                start += 1
+                if _code(d) == RSP_AUTH_FAIL:
+                    return session, last, "auth_fail"
+                st = parse_state(d)
+                if st is None:
+                    continue
+                if st.position is None and last is not None:
+                    st = replace(st, position=last.position)
+                last = st
+                if st.state == STATE_STOPPED:
+                    stopped = True
+            if stopped or not session.client.is_connected:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await self._wait_event(session, remaining)
+        if stopped and last is not None:
+            self._report(last)
+
+        # Пауза на успокоение контроллера, прерываемая новой командой.
+        if self._pending is None:
+            try:
+                await asyncio.wait_for(self._wake.wait(), PRESTOP_SETTLE)
+            except asyncio.TimeoutError:
+                pass
+        if self._pending is not None:
+            return session, last, "superseded"
+        if not session.client.is_connected:
+            session = await self._ensure_session(session)
+            if self._pending is not None:
+                return session, last, "superseded"
+        return session, last, None
+
     async def _drive(
         self,
         session: _Session | None,
@@ -609,11 +672,33 @@ class IstokWindowClient:
         # Пока шло подключение, могла прийти более новая команда.
         if self._pending is not None:
             return session, None, "superseded"
+        prestopped = False
+        if (
+            len(payload) >= 2
+            and payload[1] == CMD_SET_POSITION
+            and not self._calibrating
+        ):
+            session, pre_last, pre = await self._stop_before_position(session)
+            if pre is not None:
+                return session, pre_last, pre
+            prestopped = True
+        # Все уведомления, пришедшие до этого момента (в том числе ответ
+        # «остановлено» на предварительный «Стоп»), в разбор не попадают.
         start = len(session.notifications)
         await session.write(payload)
         deadline = time.monotonic() + timeout
         last: WindowStatus | None = None
         sent_at = time.monotonic()
+        # После предварительного «Стоп» его запоздавший ответ «остановлено»
+        # может прийти уже после отправки позиции. В первые
+        # STALE_STOP_GRACE секунд «остановлено» не в целевой позиции
+        # считаем устаревшим и не завершаем команду.
+        guard_stale = prestopped
+        target = (
+            payload[6]
+            if guard_stale and len(payload) >= 7
+            else None
+        )
         while True:
             if self._pending is not None:
                 return session, last, "superseded"
@@ -622,6 +707,21 @@ class IstokWindowClient:
                 start, last, stopped, auth_fail = self._scan(session, start, last)
                 if auth_fail:
                     return session, last, "auth_fail"
+                if (
+                    stopped
+                    and guard_stale
+                    and time.monotonic() - sent_at < STALE_STOP_GRACE
+                    and (
+                        last is None
+                        or last.position is None
+                        or last.position != target
+                    )
+                ):
+                    _LOGGER.debug(
+                        "Привод %s: пропущено устаревшее «остановлено» после «Стоп»",
+                        self.address,
+                    )
+                    stopped = False
                 if stopped:
                     return session, last, "stopped"
                 if self._pending is not None:
